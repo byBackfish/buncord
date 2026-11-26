@@ -76,9 +76,6 @@ export interface CommandData {
   preconditions?: Precondition[];
 }
 
-/** @deprecated Use {@link CommandData} instead. */
-export type Command = CommandData;
-
 export type CommandReturnable =
   | void
   | null

@@ -13,6 +13,7 @@ import {
   MessageFlags,
   MessageFlagsBitField,
   ModalBuilder,
+  Snowflake,
 } from 'discord.js';
 import type { BunClient } from '@client';
 import { BunCommand } from '@client';
@@ -23,7 +24,10 @@ import type {
   Precondition,
   PreconditionResult,
 } from '@struct/command/Command';
-import type { CommandErrorPayload } from '@client/BunClient';
+import type {
+  CommandDenialKind,
+  CommandErrorPayload,
+} from '@client/BunClient';
 import { glob } from 'glob';
 import { resolve } from 'path'
 
@@ -74,6 +78,112 @@ interface EffectiveOptions {
   errorMessage?: string;
   cooldown?: CooldownOptions;
   preconditions: Precondition[];
+}
+
+export interface CommandPartition {
+  global: BunCommand[];
+  guilds: Map<Snowflake, BunCommand[]>;
+}
+
+/**
+ * Split commands into global ones and per-guild ones. Commands with
+ * `guildIDs` register ONLY in those guilds (never globally).
+ */
+export function partitionCommands(
+  commands: Iterable<BunCommand>
+): CommandPartition {
+  const global: BunCommand[] = [];
+  const guilds = new Map<Snowflake, BunCommand[]>();
+  for (const command of commands) {
+    const ids = command.data.guildIDs?.length
+      ? [...new Set(command.data.guildIDs)]
+      : null;
+    if (!ids) {
+      global.push(command);
+      continue;
+    }
+    for (const id of ids) {
+      let list = guilds.get(id);
+      if (!list) {
+        list = [];
+        guilds.set(id, list);
+      }
+      list.push(command);
+    }
+  }
+  return { global, guilds };
+}
+
+function pickField(
+  source: Record<string, unknown>,
+  ...keys: string[]
+): unknown {
+  for (const key of keys) {
+    const value = source[key];
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
+/**
+ * Normalized fingerprint for deploy diffing. Accepts both camelCase (our
+ * `toJSON`) and snake_case (Discord API) shapes, filling Discord's
+ * documented field defaults so identical commands compare equal.
+ */
+export function commandFingerprint(command: unknown): string {
+  const c = (command ?? {}) as Record<string, unknown>;
+  return JSON.stringify({
+    name: c.name ?? null,
+    type: c.type ?? ApplicationCommandType.ChatInput,
+    description: pickField(c, 'description') ?? '',
+    options: pickField(c, 'options') ?? [],
+    perms:
+      pickField(c, 'defaultMemberPermissions', 'default_member_permissions') ??
+      null,
+    dm: pickField(c, 'dmPermission', 'dm_permission') ?? true,
+    nsfw: pickField(c, 'nsfw') ?? false,
+    contexts: pickField(c, 'contexts') ?? null,
+    nameLocalizations:
+      pickField(c, 'nameLocalizations', 'name_localizations') ?? null,
+    descriptionLocalizations:
+      pickField(
+        c,
+        'descriptionLocalizations',
+        'description_localizations'
+      ) ?? null,
+  });
+}
+
+/**
+ * True when deploying `desired` would change anything versus `current`
+ * (extra, missing, or modified commands). Current entries may be raw API
+ * payloads or discord.js structures with `toJSON()`.
+ */
+export function scopeNeedsDeploy(
+  desired: ApplicationCommandData[],
+  current: Iterable<unknown>
+): boolean {
+  const keyOf = (json: Record<string, unknown>) =>
+    `${(json.type as ApplicationCommandType | undefined) ?? ApplicationCommandType.ChatInput}:${json.name}`;
+  const wanted = new Map<string, string>();
+  for (const cmd of desired)
+    wanted.set(
+      keyOf(cmd as unknown as Record<string, unknown>),
+      commandFingerprint(cmd)
+    );
+  const existing = new Map<string, string>();
+  for (const cmd of current) {
+    const json = (
+      typeof (cmd as { toJSON?: unknown }).toJSON === 'function'
+        ? (cmd as { toJSON: () => unknown }).toJSON()
+        : cmd
+    ) as Record<string, unknown>;
+    existing.set(keyOf(json), commandFingerprint(json));
+  }
+  if (wanted.size !== existing.size) return true;
+  for (const [key, fingerprint] of wanted)
+    if (existing.get(key) !== fingerprint) return true;
+  return false;
 }
 
 export function formatDuration(ms: number): string {
@@ -167,15 +277,75 @@ export class CommandHandler {
     }
   }
 
-  public async registerCommands(): Promise<void> {
-    const data: ApplicationCommandData[] = [];
-
-    this.commands.forEach((command) => {
-      data.push(command.toJSON());
-    });
-
+  public async registerCommands(
+    options: { dryRun?: boolean } = {}
+  ): Promise<void> {
     if (!this.client.application) throw new Error('Client is not ready');
-    await this.client.application.commands.set(data);
+    const { global, guilds } = partitionCommands(this.commands.values());
+    await this.syncScope(null, global, options.dryRun ?? false);
+    for (const [guildId, commands] of guilds)
+      await this.syncScope(guildId, commands, options.dryRun ?? false);
+  }
+
+  private async syncScope(
+    guildId: Snowflake | null,
+    commands: BunCommand[],
+    dryRun: boolean
+  ): Promise<void> {
+    const label = guildId ?? 'global';
+    const app = this.client.application;
+    if (!app) throw new Error('Client is not ready');
+
+    let desired: ApplicationCommandData[];
+    try {
+      desired = commands.map((command) => command.toJSON());
+    } catch (error) {
+      this.client.logger.error(
+        `Invalid command definition for ${label} scope:`,
+        error
+      );
+      return;
+    }
+
+    let current: Iterable<unknown> = [];
+    try {
+      current = guildId
+        ? ((await app.commands.fetch(undefined, {
+            guildId,
+          } as never)) as Iterable<unknown>)
+        : await app.commands.fetch();
+    } catch (error) {
+      this.client.logger.warn(
+        `Could not fetch ${label} commands, deploying anyway:`,
+        error
+      );
+    }
+
+    try {
+      if (!scopeNeedsDeploy(desired, current)) {
+        this.client.logger.log(
+          `Commands for ${label} are up to date (${desired.length}), skipping.`
+        );
+        return;
+      }
+      if (dryRun) {
+        this.client.logger.log(
+          `[dry-run] Would deploy ${desired.length} ${label} command(s).`
+        );
+        return;
+      }
+      if (guildId) await app.commands.set(desired, guildId);
+      else await app.commands.set(desired);
+      this.client.logger.log(
+        `Registered ${desired.length} ${label} command(s).`
+      );
+    } catch (error) {
+      // One failing scope (e.g. removed guild) must not block the rest.
+      this.client.logger.error(
+        `Failed to register ${label} commands:`,
+        error
+      );
+    }
   }
 
   public async handleInteraction(interaction: Interaction): Promise<void> {
@@ -211,9 +381,29 @@ export class CommandHandler {
 
   private async deny(
     interaction: AnyCommandInteraction,
+    command: BunCommand,
+    leaf: BunCommand,
     reason: DenialReason
   ): Promise<void> {
-    await this.replyDenied(interaction, this.messages[reason]);
+    await this.denyWith(interaction, command, leaf, reason, this.messages[reason]);
+  }
+
+  private async denyWith(
+    interaction: AnyCommandInteraction,
+    command: BunCommand,
+    leaf: BunCommand,
+    reason: CommandDenialKind,
+    message: string
+  ): Promise<void> {
+    this.client.emit('commandError', {
+      command,
+      leaf,
+      interaction,
+      error: null,
+      kind: 'denial',
+      denial: { reason, message },
+    });
+    await this.replyDenied(interaction, message);
   }
 
   private effectiveOptions(root: BunCommand, leaf: BunCommand): EffectiveOptions {
@@ -406,6 +596,7 @@ export class CommandHandler {
   private async fail(
     interaction: AnyCommandInteraction,
     command: BunCommand,
+    leaf: BunCommand,
     error: unknown,
     errorMessage?: string
   ): Promise<void> {
@@ -413,7 +604,13 @@ export class CommandHandler {
       `Error executing command "${command.name}":`,
       error
     );
-    const payload: CommandErrorPayload = { command, interaction, error };
+    const payload: CommandErrorPayload = {
+      command,
+      leaf,
+      interaction,
+      error,
+      kind: 'execution',
+    };
     this.client.emit('commandError', payload);
     const content =
       errorMessage ??
@@ -484,6 +681,7 @@ export class CommandHandler {
     }
 
     let result: Awaited<ReturnType<BunCommand['execute']>>;
+    const started = Date.now();
     try {
       // interaction.client IS this BunClient at runtime; context menu
       // interactions additionally aren't chat input interactions, so this
@@ -493,9 +691,15 @@ export class CommandHandler {
         args
       );
     } catch (error) {
-      await this.fail(interaction, command, error, eff.errorMessage);
+      await this.fail(interaction, command, leaf, error, eff.errorMessage);
       return;
     }
+    this.client.emit('commandExecuted', {
+      command,
+      leaf,
+      interaction,
+      durationMs: Date.now() - started,
+    });
 
     const mapped = this.mapResult(result);
     if (mapped == null) return;
@@ -504,6 +708,7 @@ export class CommandHandler {
         await this.fail(
           interaction,
           command,
+          leaf,
           new Error(
             'A modal must be the initial response; disable autoDefer for this command'
           ),
@@ -518,7 +723,7 @@ export class CommandHandler {
     try {
       this.assertComponentsV2Safe(mapped);
     } catch (error) {
-      await this.fail(interaction, command, error, eff.errorMessage);
+      await this.fail(interaction, command, leaf, error, eff.errorMessage);
       return;
     }
 
@@ -558,7 +763,7 @@ export class CommandHandler {
 
     const denied = this.checkConstraints(interaction, eff);
     if (denied) {
-      await this.deny(interaction, denied);
+      await this.deny(interaction, root, leaf, denied);
       return;
     }
 
@@ -567,15 +772,23 @@ export class CommandHandler {
       try {
         verdict = await check(interaction as BunChatInputInteraction);
       } catch (error) {
-        this.client.logger.error(
-          `Error in precondition for "${path.join(' ')}":`,
-          error
+        await this.fail(
+          interaction,
+          root,
+          leaf,
+          error,
+          eff.errorMessage
         );
-        await this.replyDenied(interaction, this.messages.error);
         return;
       }
       if (verdict !== true) {
-        await this.replyDenied(interaction, verdict);
+        await this.denyWith(
+          interaction,
+          root,
+          leaf,
+          'precondition',
+          verdict
+        );
         return;
       }
     }
@@ -583,7 +796,7 @@ export class CommandHandler {
     if (eff.cooldown) {
       const limited = this.checkCooldown(interaction, path, eff.cooldown);
       if (limited) {
-        await this.replyDenied(interaction, limited);
+        await this.denyWith(interaction, root, leaf, 'cooldown', limited);
         return;
       }
     }
@@ -612,7 +825,7 @@ export class CommandHandler {
 
     const denied = this.checkConstraints(interaction, eff);
     if (denied) {
-      await this.deny(interaction, denied);
+      await this.deny(interaction, command, command, denied);
       return;
     }
 
@@ -626,15 +839,17 @@ export class CommandHandler {
           interaction as unknown as BunChatInputInteraction
         );
       } catch (error) {
-        this.client.logger.error(
-          `Error in precondition for "${command.name}":`,
-          error
-        );
-        await this.replyDenied(interaction, this.messages.error);
+        await this.fail(interaction, command, command, error, eff.errorMessage);
         return;
       }
       if (verdict !== true) {
-        await this.replyDenied(interaction, verdict);
+        await this.denyWith(
+          interaction,
+          command,
+          command,
+          'precondition',
+          verdict
+        );
         return;
       }
     }
@@ -646,7 +861,13 @@ export class CommandHandler {
         eff.cooldown
       );
       if (limited) {
-        await this.replyDenied(interaction, limited);
+        await this.denyWith(
+          interaction,
+          command,
+          command,
+          'cooldown',
+          limited
+        );
         return;
       }
     }

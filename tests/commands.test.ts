@@ -1,91 +1,16 @@
 import { describe, expect, test } from 'bun:test';
-import { EventEmitter } from 'events';
 import { ApplicationCommandOptionType, MessageFlags } from 'discord.js';
 import {
   BunClient,
+  commandFingerprint,
   defineCommand,
-  defineListener,
-  defineModal,
   defineSubcommand,
   defineUserCommand,
-  paginate,
+  partitionCommands,
+  scopeNeedsDeploy,
 } from '../src/index';
 import { BunCommand } from '../src/client/command/BunCommand';
-import { InteractionAwaiter } from '../src/client/interaction/InteractionAwaiter';
-
-function mockAwaiter() {
-  const emitter = new EventEmitter();
-  const awaiter = new InteractionAwaiter({
-    on: emitter.on.bind(emitter),
-  } as unknown as BunClient);
-  return { emitter, awaiter };
-}
-
-const fakeInteraction = (customId: string, userId = '1') =>
-  ({ customId, user: { id: userId } }) as never;
-
-describe('InteractionAwaiter (static customIds)', () => {
-  test('filter scoping: wrong user is ignored', async () => {
-    const { emitter, awaiter } = mockAwaiter();
-    const p = awaiter.awaitInteraction<any>('clickme', {
-      filter: (i) => i.user.id === '2',
-      time: 1000,
-    });
-    emitter.emit('interactionCreate', fakeInteraction('clickme', '1'));
-    emitter.emit('interactionCreate', fakeInteraction('clickme', '2'));
-    const got = await p;
-    expect(got.user.id).toBe('2');
-  });
-
-  test('concurrent awaiters on one static id each get their own', async () => {
-    const { emitter, awaiter } = mockAwaiter();
-    const a = awaiter.awaitInteraction<any>('vote', {
-      filter: (i) => i.user.id === 'a',
-      time: 1000,
-    });
-    const b = awaiter.awaitInteraction<any>('vote', {
-      filter: (i) => i.user.id === 'b',
-      time: 1000,
-    });
-    emitter.emit('interactionCreate', fakeInteraction('vote', 'b'));
-    emitter.emit('interactionCreate', fakeInteraction('vote', 'a'));
-    expect((await a).user.id).toBe('a');
-    expect((await b).user.id).toBe('b');
-  });
-
-  test('rejects on timeout and cleans up', async () => {
-    const { awaiter } = mockAwaiter();
-    const p = awaiter.awaitInteraction<any>('ghost', { time: 20 });
-    await expect(p).rejects.toThrow('Timed out');
-    expect((awaiter as any).awaitMap.size).toBe(0);
-  });
-
-  test('maxUses collects an array', async () => {
-    const { emitter, awaiter } = mockAwaiter();
-    const p = awaiter.awaitInteraction<any>('poll', {
-      time: 1000,
-      maxUses: 2,
-    });
-    emitter.emit('interactionCreate', fakeInteraction('poll', '1'));
-    emitter.emit('interactionCreate', fakeInteraction('poll', '2'));
-    const got = await p;
-    expect(Array.isArray(got)).toBe(true);
-    expect(got.length).toBe(2);
-  });
-});
-
-describe('custom ids', () => {
-  test('create/parse roundtrip + guards', () => {
-    const client = new BunClient({ intents: [] });
-    expect(client.parseCustomId(client.createCustomId('vote', 'abc'))).toEqual(
-      { action: 'vote', state: 'abc' }
-    );
-    expect(client.parseCustomId('clickme')).toEqual({ action: 'clickme' });
-    expect(() => client.createCustomId('a', 'x'.repeat(100))).toThrow('1-100');
-    expect(() => client.createCustomId('has:colon')).toThrow();
-    expect(typeof client.makeRandom('x')).toBe('string');
-  });
-});
+import { stubCommandInteraction, stubOptions } from './helpers';
 
 describe('command permissions', () => {
   test('userPermissions maps to default_member_permissions', () => {
@@ -105,54 +30,7 @@ describe('command permissions', () => {
     });
     expect(cmd.toJSON().defaultMemberPermissions).toBe('8');
   });
-
-  test('legacy (name, options) constructor still works', () => {
-    const cmd = new BunCommand('mod', { description: 'd' });
-    expect(cmd.name).toBe('mod');
-    expect(cmd.data.description).toBe('d');
-  });
 });
-
-function stubOptions(optionValues: Record<string, unknown> = {}) {
-  return {
-    get: (name: string) =>
-      name in optionValues ? { value: optionValues[name] } : null,
-    getSubcommandGroup: (_required?: boolean) => null,
-    getSubcommand: (_required?: boolean) => null,
-  };
-}
-
-function stubCommandInteraction(commandName = 'test', overrides: any = {}) {
-  const calls: any = {};
-  return {
-    calls,
-    interaction: {
-      commandName,
-      user: { id: 'user1', bot: false },
-      memberPermissions: null,
-      appPermissions: null,
-      guildId: null,
-      inGuild: () => false,
-      channel: null,
-      replied: false,
-      deferred: false,
-      options: stubOptions(),
-      isChatInputCommand: () => true,
-      isUserContextMenuCommand: () => false,
-      isMessageContextMenuCommand: () => false,
-      isAutocomplete: () => false,
-      reply: async (opts: any) => {
-        calls.reply = opts;
-        return null;
-      },
-      editReply: async (opts: any) => {
-        calls.editReply = opts;
-        return null;
-      },
-      ...overrides,
-    } as never,
-  };
-}
 
 describe('CommandHandler', () => {
   test('add() registers programmatically; duplicates throw', () => {
@@ -165,7 +43,6 @@ describe('CommandHandler', () => {
     client.commandHandler.add(new Ping());
     expect(client.commandHandler.commands.has('1:ping')).toBe(true);
     expect(() => client.commandHandler.add(new Ping())).toThrow('Duplicate');
-
     // Same name with a different command type coexists.
     client.commandHandler.add(
       defineUserCommand({
@@ -177,6 +54,7 @@ describe('CommandHandler', () => {
     );
     expect(client.commandHandler.commands.has('2:ping')).toBe(true);
   });
+
 
   test('execute throw emits commandError and replies', async () => {
     const client = new BunClient({ intents: [] });
@@ -199,10 +77,36 @@ describe('CommandHandler', () => {
     await client.commandHandler.handleInteraction(interaction as never);
 
     expect(payload?.command.name).toBe('test');
+    expect(payload?.kind).toBe('execution');
     expect(String(payload?.error)).toContain('boom');
     expect(calls.reply.content).toBe(
       client.commandHandler.messages.error
     );
+  });
+
+  test('successful runs emit commandExecuted with timing', async () => {
+    const client = new BunClient({ intents: [] });
+    client.commandHandler.add(
+      defineCommand({
+        name: 'test',
+        description: 'd',
+        async execute() {
+          return 'ok';
+        },
+      })
+    );
+
+    let payload: any = null;
+    client.on('commandExecuted', (p) => {
+      payload = p;
+    });
+    const { interaction, calls } = stubCommandInteraction();
+    await client.commandHandler.handleInteraction(interaction as never);
+
+    expect(calls.reply.content).toBe('ok');
+    expect(payload?.command.name).toBe('test');
+    expect(payload?.leaf.name).toBe('test');
+    expect(typeof payload?.durationMs).toBe('number');
   });
 
   test('ownerOnly denies non-owners ephemerally', async () => {
@@ -217,12 +121,18 @@ describe('CommandHandler', () => {
     }
     client.commandHandler.add(new Secret() as never);
 
+    let payload: any = null;
+    client.on('commandError', (p) => {
+      payload = p;
+    });
     const { interaction, calls } = stubCommandInteraction();
     await client.commandHandler.handleInteraction(interaction as never);
 
     expect(calls.reply.content).toBe(
       client.commandHandler.messages.owner
     );
+    expect(payload?.kind).toBe('denial');
+    expect(payload?.denial.reason).toBe('owner');
   });
 });
 
@@ -455,151 +365,6 @@ describe('cooldowns and preconditions', () => {
   });
 });
 
-describe('collectors', () => {
-  test('collects until max, then ends with limit', async () => {
-    const { emitter, awaiter } = mockAwaiter();
-    const c = awaiter.collect<any>('vote', { time: 1000, max: 2 });
-    const seen: string[] = [];
-    let endReason: unknown = null;
-    c.on('collect', (i) => seen.push(i.user.id));
-    c.on('end', (_collected, reason) => {
-      endReason = reason;
-    });
-    emitter.emit('interactionCreate', fakeInteraction('vote', 'a'));
-    emitter.emit('interactionCreate', fakeInteraction('vote', 'b'));
-    emitter.emit('interactionCreate', fakeInteraction('vote', 'c'));
-    await new Promise((r) => setTimeout(r, 10));
-    expect(seen).toEqual(['a', 'b']);
-    expect(c.ended).toBe(true);
-    expect(endReason).toBe('limit');
-    expect(c.collected.length).toBe(2);
-  });
-
-  test('async iteration yields items then ends on time', async () => {
-    const { emitter, awaiter } = mockAwaiter();
-    const c = awaiter.collect<any>('v', { time: 30 });
-    const seen: string[] = [];
-    const done = (async () => {
-      for await (const i of c) seen.push(i.user.id);
-    })();
-    emitter.emit('interactionCreate', fakeInteraction('v', 'x'));
-    await done;
-    expect(seen).toEqual(['x']);
-    expect(c.endReason).toBe('time');
-  });
-
-  test('stop() ends early with stopped', () => {
-    const { awaiter } = mockAwaiter();
-    const c = awaiter.collect<any>('s', { time: 0 });
-    let ended = false;
-    c.on('end', () => {
-      ended = true;
-    });
-    c.stop();
-    expect(c.ended).toBe(true);
-    expect(ended).toBe(true);
-    expect(c.endReason).toBe('stopped');
-  });
-});
-
-describe('defineModal', () => {
-  test('builds ids and parses typed values', () => {
-    const m = defineModal({
-      action: 'username-modal',
-      title: 'T',
-      fields: [{ id: 'name', label: 'Name?' }],
-    });
-    expect(m.id()).toBe('username-modal');
-    expect(m.id('u1')).toBe('username-modal:u1');
-    expect(m.build('u1').data.custom_id).toBe('username-modal:u1');
-    const values = m.parse({
-      fields: {
-        getTextInputValue: (id: string) => (id === 'name' ? 'fish' : ''),
-      },
-    } as never);
-    expect(values).toEqual({ name: 'fish' });
-  });
-});
-
-describe('paginate', () => {
-  const quietFake = (customId: string, userId = 'u1') => ({
-    customId,
-    user: { id: userId },
-    isChatInputCommand: () => false,
-    isUserContextMenuCommand: () => false,
-    isMessageContextMenuCommand: () => false,
-    isAutocomplete: () => false,
-  });
-
-  const buttonIds = (reply: any) => {
-    const out: Record<string, string> = {};
-    for (const b of reply.components[0].components)
-      out[b.data.custom_id.split(':').pop()!] = b.data.custom_id;
-    return out;
-  };
-
-  test('next/prev turn pages, stop strips components', async () => {
-    const client = new BunClient({ intents: [] });
-    const calls: any = {};
-    const interaction: any = {
-      user: { id: 'u1', bot: false },
-      replied: false,
-      deferred: false,
-      reply: async (opts: any) => {
-        interaction.replied = true;
-        calls.reply = opts;
-        return null;
-      },
-      editReply: async (opts: any) => {
-        calls.edit = opts;
-        return null;
-      },
-    };
-    const done = paginate(client, interaction as never, ['a', 'b', 'c'], {
-      time: 1000,
-    });
-    await new Promise((r) => setTimeout(r, 10));
-
-    const ids = buttonIds(calls.reply);
-    client.emit('interactionCreate', quietFake(ids.next) as never);
-    await new Promise((r) => setTimeout(r, 10));
-    expect(calls.edit.content).toBe('b');
-
-    client.emit('interactionCreate', quietFake(ids.prev) as never);
-    await new Promise((r) => setTimeout(r, 10));
-    expect(calls.edit.content).toBe('a');
-
-    client.emit('interactionCreate', quietFake(ids.stop) as never);
-    expect(await done).toBe(0);
-    expect(calls.edit.components).toEqual([]);
-  });
-
-  test('timeout applies onTimeout behavior', async () => {
-    const client = new BunClient({ intents: [] });
-    const calls: any = {};
-    const interaction: any = {
-      user: { id: 'u1', bot: false },
-      replied: false,
-      deferred: false,
-      reply: async (opts: any) => {
-        interaction.replied = true;
-        calls.reply = opts;
-        return null;
-      },
-      editReply: async (opts: any) => {
-        calls.edit = opts;
-        return null;
-      },
-    };
-    const done = paginate(client, interaction as never, ['a', 'b'], {
-      time: 30,
-      onTimeout: 'remove',
-    });
-    expect(await done).toBe(0);
-    expect(calls.edit.components).toEqual([]);
-  });
-});
-
 describe('components v2', () => {
   test('content mixed with IsComponentsV2 is rejected clearly', async () => {
     const client = new BunClient({ intents: [] });
@@ -627,26 +392,112 @@ describe('components v2', () => {
   });
 });
 
-describe('defineListener', () => {
-  test('factory listeners wire up and receive events', async () => {
-    const client = new BunClient({ intents: [] });
-
-    let got: any = null;
-    client.listenerHandler.add(
-      defineListener({
-        event: 'commandError' as never,
-        execute(p: any) {
-          got = p;
+describe('registerCommands dry-run', () => {
+  function fakeApp(commands: any[] = []) {
+    const calls: any = {};
+    return {
+      calls,
+      app: {
+        commands: {
+          fetch: async () => commands,
+          set: async (data: any) => {
+            calls.set = data;
+            return data;
+          },
         },
-      }) as never
-    );
+      },
+    };
+  }
 
-    client.emit('commandError', {
-      command: null,
-      interaction: null,
-      error: new Error('x'),
-    } as never);
-    await new Promise((r) => setTimeout(r, 10));
-    expect(String((got as any)?.error)).toContain('x');
+  function oneCommandClient() {
+    const client = new BunClient({ intents: [] });
+    client.commandHandler.add(
+      defineCommand({
+        name: 'ping',
+        description: 'd',
+        async execute() {
+          return 'pong';
+        },
+      })
+    );
+    return client;
+  }
+
+  test('dry-run deploys nothing', async () => {
+    const client = oneCommandClient();
+    const { calls, app } = fakeApp([]);
+    (client as any).application = app;
+    await client.commandHandler.registerCommands({ dryRun: true });
+    expect(calls.set).toBeUndefined();
+  });
+
+  test('real run PUTs when changed, skips when current', async () => {
+    const fresh = oneCommandClient();
+    const freshApp = fakeApp([]);
+    (fresh as any).application = freshApp.app;
+    await fresh.commandHandler.registerCommands();
+    expect(freshApp.calls.set.length).toBe(1);
+
+    const current = oneCommandClient();
+    const matching = [
+      {
+        id: '1',
+        type: 1,
+        name: 'ping',
+        description: 'd',
+        default_member_permissions: null,
+        dm_permission: true,
+        nsfw: false,
+        options: [],
+      },
+    ];
+    const currentApp = fakeApp(matching);
+    (current as any).application = currentApp.app;
+    await current.commandHandler.registerCommands();
+    expect(currentApp.calls.set).toBeUndefined();
+  });
+});
+
+describe('guild registration', () => {
+  test('partitionCommands splits global vs guild (deduped)', () => {
+    const global = new BunCommand({ name: 'g', description: 'd' });
+    const scoped = new BunCommand({
+      name: 's',
+      description: 'd',
+      guildIDs: ['g1', 'g1', 'g2'],
+    });
+    const { global: globals, guilds } = partitionCommands([global, scoped]);
+    expect(globals.map((c) => c.name)).toEqual(['g']);
+    expect([...guilds.keys()].sort()).toEqual(['g1', 'g2']);
+    expect(guilds.get('g1')?.map((c) => c.name)).toEqual(['s']);
+  });
+
+  test('scopeNeedsDeploy compares across camel/snake shapes', () => {
+    const desired = [
+      new BunCommand({ name: 'ping', description: 'd' }).toJSON(),
+    ];
+    const sameAsApi = [
+      {
+        id: '1',
+        type: 1,
+        name: 'ping',
+        description: 'd',
+        default_member_permissions: null,
+        dm_permission: true,
+        nsfw: false,
+        options: [],
+      },
+    ];
+    expect(scopeNeedsDeploy(desired, sameAsApi)).toBe(false);
+
+    const changed = [{ ...sameAsApi[0], description: 'other' }];
+    expect(scopeNeedsDeploy(desired, changed)).toBe(true);
+    expect(scopeNeedsDeploy(desired, [])).toBe(true);
+    expect(scopeNeedsDeploy(desired, [...sameAsApi, { ...sameAsApi[0], name: 'extra', id: '2' }])).toBe(true);
+  });
+
+  test('commandFingerprint is stable for equivalent shapes', () => {
+    const a = new BunCommand({ name: 'ping', description: 'd' }).toJSON();
+    expect(commandFingerprint(a)).toBe(commandFingerprint({ ...a }));
   });
 });

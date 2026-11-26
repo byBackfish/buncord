@@ -16,22 +16,49 @@ import {
 import { BunConsole } from "./util/console";
 import { createCustomId, parseCustomId } from "./util/customId";
 import { ListenerHandler } from ".";
-import { randomUUID } from "crypto";
 import type { BunCommand } from "@client";
 import type {
   ChatInputCommandInteraction,
   ContextMenuCommandInteraction,
 } from "discord.js";
 
+export type CommandDenialKind =
+  | 'owner'
+  | 'permissions'
+  | 'self'
+  | 'guild'
+  | 'dm'
+  | 'guildOnly'
+  | 'nsfw'
+  | 'thread'
+  | 'forum'
+  | 'precondition'
+  | 'cooldown';
+
 export interface CommandErrorPayload {
   command: BunCommand;
+  /** The leaf subcommand that ran (or would have run); same as `command` without subcommands. */
+  leaf: BunCommand;
   interaction: ChatInputCommandInteraction | ContextMenuCommandInteraction;
   error: unknown;
+  /** `'execution'` = the command threw; `'denial'` = a check rejected it. */
+  kind: 'execution' | 'denial';
+  denial?: { reason: CommandDenialKind; message: string };
+}
+
+export interface CommandExecutedPayload {
+  command: BunCommand;
+  /** The leaf subcommand that ran; same as `command` without subcommands. */
+  leaf: BunCommand;
+  interaction: ChatInputCommandInteraction | ContextMenuCommandInteraction;
+  /** Wall-clock time spent inside `execute`, in milliseconds. */
+  durationMs: number;
 }
 
 declare module "discord.js" {
   interface ClientEvents {
     commandError: [payload: CommandErrorPayload];
+    commandExecuted: [payload: CommandExecutedPayload];
   }
 }
 
@@ -67,17 +94,15 @@ export class BunClient extends Client {
     });
   }
 
-  /** @deprecated Use {@link logger} instead. */
-  public get console(): BunConsole {
-    return this.logger;
-  }
-
   /** Load commands + listeners. Idempotent; called automatically by login(). */
   public async loadAll(): Promise<void> {
     if (this.loaded) return;
     this.loaded = true;
     await this.commandHandler.loadCommands();
     await this.listenerHandler.loadListeners();
+    this.logger.log(
+      `Loaded ${this.commandHandler.commands.size} command(s) and ${this.listenerHandler.listeners.length} listener(s).`
+    );
   }
 
   public override async login(token?: string): Promise<string> {
@@ -122,18 +147,6 @@ export class BunClient extends Client {
   }
 
   /**
-   * @deprecated Use {@link awaitInteraction} instead.
-   */
-  public await<T extends Interaction>(
-    customId: string,
-    maxUses = 1
-  ): Promise<T | T[]> {
-    return this.interactionAwaiter.awaitInteraction<T>(customId, {
-      maxUses: maxUses as 1,
-    });
-  }
-
-  /**
    * Build a namespaced customId (`action` or `action:state`) within Discord's
    * 1-100 character limit. Prefer one stable id per action and disambiguate
    * concurrent uses with `awaitInteraction` filters, not random ids.
@@ -144,13 +157,5 @@ export class BunClient extends Client {
 
   public parseCustomId(customId: string): { action: string; state?: string } {
     return parseCustomId(customId);
-  }
-
-  /**
-   * @deprecated Prefer stable ids via {@link createCustomId} plus
-   * `awaitInteraction` filters. Kept for backwards compatibility.
-   */
-  public makeRandom(customId: string): string {
-    return `${customId}:${randomUUID().split("-")[0]}`;
   }
 }

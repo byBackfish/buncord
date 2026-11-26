@@ -29,49 +29,15 @@ type LeafOptionData = Exclude<
 >;
 
 export class BunCommand<TClient extends BunClient = BunClient> {
-  /**
-   * @deprecated Use `ApplicationCommandOptionType` from discord.js instead.
-   */
-  static Type = {
-    SUB_COMMAND: ApplicationCommandOptionType.Subcommand,
-    SUB_COMMAND_GROUP: ApplicationCommandOptionType.SubcommandGroup,
-    STRING: ApplicationCommandOptionType.String,
-    INTEGER: ApplicationCommandOptionType.Integer,
-    BOOLEAN: ApplicationCommandOptionType.Boolean,
-    USER: ApplicationCommandOptionType.User,
-    CHANNEL: ApplicationCommandOptionType.Channel,
-    ROLE: ApplicationCommandOptionType.Role,
-    MENTIONABLE: ApplicationCommandOptionType.Mentionable,
-    NUMBER: ApplicationCommandOptionType.Number,
-    ATTACHMENT: ApplicationCommandOptionType.Attachment,
-  } as const;
-
   public client!: TClient;
   public readonly data: CommandData;
 
-  constructor(def: CommandData);
-  /**
-   * @deprecated Pass a single descriptor object instead:
-   * `super({ name, description, ... })`.
-   */
-  constructor(name: string, options: Omit<CommandData, "name">);
-  constructor(
-    defOrName: CommandData | string,
-    legacyOptions?: Omit<CommandData, "name">
-  ) {
-    this.data =
-      typeof defOrName === "string"
-        ? { ...legacyOptions!, name: defOrName }
-        : defOrName;
+  constructor(def: CommandData) {
+    this.data = def;
   }
 
   public get name(): string {
     return this.data.name;
-  }
-
-  /** @deprecated Use {@link data} instead. */
-  public get options(): CommandData {
-    return this.data;
   }
 
   /** True when this node is a subcommand group (has nested subcommands). */

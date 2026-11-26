@@ -75,10 +75,13 @@ are recommended. `defineSubcommand`, `defineUserCommand`,
 
 Slash commands, subcommands/groups, user/message context commands,
 autocomplete, buttons/selects/modals via collectors and one-shot awaits,
-pagination helper, cooldowns, preconditions (`hasRole`,
-`inVoiceChannel`, `inThread` included), owner-only + permission gating
-enforced on Discord (`default_member_permissions`, `contexts`) and at
-runtime, Components V2 validation, localizations, audit-friendly logging.
+`confirm()` / `promptText()` / `paginate()` helpers, cooldowns,
+preconditions (`hasRole`, `inVoiceChannel`, `inThread` included),
+owner-only + permission gating enforced on Discord
+(`default_member_permissions`, `contexts`) and at runtime, guild-scoped
+registration with diffed deploys (`registerCommands({ dryRun })`),
+Components V2 validation, localizations, `commandError` / `commandExecuted`
+observability events, audit-friendly logging.
 
 ## Versioning
 

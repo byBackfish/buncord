@@ -32,27 +32,18 @@ export interface CommandOption {
   default?: any;
 }
 
-/** @deprecated Use {@link CommandOption} instead. */
-export type CommandArgument = CommandOption;
-
 export type CommandOptionChoiceFixed = {
   name: string;
   value: string | number;
 };
-/** @deprecated Use {@link CommandOptionChoiceFixed} instead. */
-export type CommandArgumentChoiceFixed = CommandOptionChoiceFixed;
 
 export type CommandOptionChoicesFunction = (
   client: BunClient
 ) => CommandOptionChoiceFixed[];
-/** @deprecated Use {@link CommandOptionChoicesFunction} instead. */
-export type CommandArgumentChoiceFunction = CommandOptionChoicesFunction;
 
 export type CommandOptionChoices =
   | CommandOptionChoiceFixed[]
   | CommandOptionChoicesFunction;
-/** @deprecated Use {@link CommandOptionChoices} instead. */
-export type CommandArgumentChoices = CommandOptionChoices;
 
 /** Interaction with a correctly typed buncord client. */
 export type BunChatInputInteraction<
