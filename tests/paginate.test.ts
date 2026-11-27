@@ -94,7 +94,7 @@ describe('paginate', () => {
     expect(await done).toBe(0);
   });
 
-  test('container pages render V2 with buttons below content', async () => {
+  test('container pages render V2 with divider and buttons inside the container', async () => {
     const client = new BunClient({ intents: [] });
     const { calls, interaction } = stubPager();
     const page = () =>
@@ -106,9 +106,15 @@ describe('paginate', () => {
     });
     await new Promise((r) => setTimeout(r, 10));
     expect(calls.reply.flags).toBeDefined();
-    // Content container first, button row after it.
-    expect(calls.reply.components.length).toBe(2);
-    expect(calls.reply.components[0].constructor.name).toBe('ContainerBuilder');
+    // Single cohesive Components V2 container with content, separator, and buttons inside.
+    expect(calls.reply.components.length).toBe(1);
+    const json = calls.reply.components[0].toJSON();
+    expect(json.type).toBe(17); // Container
+    expect(json.components.length).toBe(3); // TextDisplay, Separator, ActionRow
+    expect(json.components[0].content).toBe('hello');
+    expect(json.components[1].type).toBe(14); // Separator
+    expect(json.components[2].type).toBe(1); // ActionRow
+    expect(json.components[2].components.map((b: any) => b.label)).toEqual(['‹', '1/2', '›']);
     expect(await done).toBe(0);
   });
 

@@ -4,6 +4,7 @@ import {
   ButtonStyle,
   type ButtonInteraction,
   ChatInputCommandInteraction,
+  ComponentType,
   ContainerBuilder,
   EmbedBuilder,
   InteractionReplyOptions,
@@ -11,8 +12,9 @@ import {
   MessageFlags,
   ModalBuilder,
   type ModalSubmitInteraction,
+  SeparatorBuilder,
+  SeparatorSpacingSize,
   Snowflake,
-  TextDisplayBuilder,
   TextInputBuilder,
   TextInputStyle,
   User,
@@ -39,6 +41,27 @@ export interface PaginateOptions {
   modalTime?: number;
 }
 
+function isContainerLike(page: unknown): page is ContainerBuilder {
+  if (page instanceof ContainerBuilder) return true;
+  if (!page || typeof page !== 'object') return false;
+  const maybe = page as { toJSON?: () => { type?: unknown }; data?: { type?: unknown } };
+  if (maybe.data?.type === ComponentType.Container) return true;
+  if (typeof maybe.toJSON === 'function') {
+    try {
+      return maybe.toJSON()?.type === ComponentType.Container;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function isEmbedLike(page: unknown): page is EmbedBuilder {
+  if (page instanceof EmbedBuilder) return true;
+  if (!page || typeof page !== 'object') return false;
+  return (page as { constructor?: { name?: string } }).constructor?.name === 'EmbedBuilder';
+}
+
 function isComponentsV2(response: InteractionReplyOptions): boolean {
   const bit = MessageFlags.IsComponentsV2 as unknown as number;
   const flags = response.flags as unknown;
@@ -57,32 +80,52 @@ function isComponentsV2(response: InteractionReplyOptions): boolean {
   return false;
 }
 
-function containerFooter(container: ContainerBuilder, index: number, total: number): ContainerBuilder {
-  const clone = new ContainerBuilder(container.toJSON());
-  clone.addTextDisplayComponents(
-    new TextDisplayBuilder().setContent(`-# Page ${index + 1}/${total}`)
-  );
-  return clone;
+function cloneContainer(container: ContainerBuilder): ContainerBuilder {
+  return new ContainerBuilder(container.toJSON());
 }
 
 function toResponse(
   page: PaginatePage,
   index: number,
-  total: number
+  total: number,
+  buttons: ActionRowBuilder<ButtonBuilder> | null,
+  strip: boolean,
 ): InteractionReplyOptions {
-  let response: InteractionReplyOptions;
   if (typeof page === 'string') {
-    response = { content: page };
-  } else if (page instanceof EmbedBuilder) {
+    return {
+      content: page,
+      components: strip || !buttons ? [] : [buttons],
+    };
+  }
+  if (isEmbedLike(page)) {
     const embed = EmbedBuilder.from(page);
     if (!embed.data.footer && total > 1)
       embed.setFooter({ text: `Page ${index + 1}/${total}` });
-    response = { embeds: [embed] };
-  } else if (page instanceof ContainerBuilder) {
-    const container = total > 1 ? containerFooter(page, index, total) : page;
-    response = { components: [container], flags: MessageFlags.IsComponentsV2 };
-  } else {
-    response = { ...page };
+    return {
+      embeds: [embed],
+      components: strip || !buttons ? [] : [buttons],
+    };
+  }
+  if (isContainerLike(page)) {
+    const container = cloneContainer(page);
+    if (!strip && buttons) {
+      container.addSeparatorComponents(
+        new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small),
+      );
+      container.addActionRowComponents(buttons);
+    }
+    return { components: [container], flags: MessageFlags.IsComponentsV2 };
+  }
+
+  const response: InteractionReplyOptions = { ...page };
+  if (!strip && buttons) {
+    if (isComponentsV2(response)) {
+      response.components = [...(response.components ?? []), buttons];
+    } else {
+      response.components = [buttons];
+    }
+  } else if (strip && !isComponentsV2(response)) {
+    response.components = [];
   }
   return response;
 }
@@ -136,8 +179,8 @@ function row(
 
 /**
  * Paginate through pages: `‹ prev`, an `x/y` button opening a page-jump
- * modal, and `next ›`. Content always renders above the buttons (this
- * matters for Components V2, where order is significant).
+ * modal, and `next ›`. For Components V2 `ContainerBuilder` pages, the divider
+ * and button bar are embedded cleanly inside the container below the content.
  *
  * Every click is acknowledged (`deferUpdate`, or the modal itself), so
  * Discord never reports "interaction failed" while the pages still turn.
@@ -170,17 +213,11 @@ export async function paginate(
 
   let index = 0;
   const send = async (disabled: boolean, strip = false) => {
-    const response = toResponse(pages[index], index, pages.length);
-    if (!strip && pages.length > 1) {
-      const buttons = row(token, index, pages.length, disabled, pageJump);
-      if (isComponentsV2(response)) {
-        response.components = [...(response.components ?? []), buttons];
-      } else {
-        response.components = [buttons];
-      }
-    } else if (strip) {
-      response.components = [];
-    }
+    const buttons =
+      !strip && pages.length > 1
+        ? row(token, index, pages.length, disabled, pageJump)
+        : null;
+    const response = toResponse(pages[index], index, pages.length, buttons, strip);
     if (interaction.replied || interaction.deferred)
       await interaction.editReply(response as never);
     else await interaction.reply(response);

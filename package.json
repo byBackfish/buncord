@@ -8,12 +8,15 @@
   "workspaces": ["examples"],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "bun build --target=bun ./src/index.ts --outfile=dist/index.js && bun run build:declaration && bun run build:alias",
+    "build": "bun build --target=bun --external discord.js ./src/index.ts --outfile=dist/index.js && bun run build:declaration && bun run build:alias",
     "build:declaration": "tsc --emitDeclarationOnly --project tsconfig.types.json",
     "build:alias": "tsc-alias",
     "postbuild": "rm tsconfig.types.tsbuildinfo",
     "link": "bun run build && bun link",
     "prepublishOnly": "bun run build"
+  },
+  "peerDependencies": {
+    "discord.js": "^14.27.0"
   },
   "dependencies": {
     "@skyra/timestamp": "^1.0.0",
